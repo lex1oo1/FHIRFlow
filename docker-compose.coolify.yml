@@ -1,0 +1,55 @@
+# Production Docker Compose tailored for Coolify (Traefik reverse proxy)
+# - No hardcoded container_name (enables zero-downtime rolling deploys)
+# - No host port bindings (Coolify routes public HTTPS traffic to web:3000)
+# - FastAPI backend stays strictly private inside the Docker network
+#   (all browser requests flow through Next.js SSR, Server Actions, and BFF SSE proxies)
+
+services:
+  api:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    environment:
+      - GEMINI_API_KEY=${GEMINI_API_KEY:-}
+      - MOCK_LLM=${MOCK_LLM:-false}
+      - DATABASE_URL=sqlite+aiosqlite:////app/data/rehabridge.db
+      - CORS_ORIGINS=${SERVICE_URL_WEB:-http://localhost:3000}
+      - ADMIN_API_TOKEN=${ADMIN_API_TOKEN:-}
+    expose:
+      - "8000"
+    volumes:
+      - backend-db:/app/data
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "python -c 'import urllib.request; urllib.request.urlopen(\"http://127.0.0.1:8000/api/health\", timeout=2)' || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+  web:
+    build:
+      context: .
+      dockerfile: frontend/Dockerfile
+    environment:
+      - SERVICE_FQDN_WEB_3000
+      - INTERNAL_API_URL=http://api:8000
+      - NEXT_PUBLIC_API_URL=${SERVICE_URL_WEB:-http://localhost:3000}
+      - REVALIDATION_SECRET=${REVALIDATION_SECRET:-}
+      - ADMIN_API_TOKEN=${ADMIN_API_TOKEN:-}
+      - PORT=3000
+    expose:
+      - "3000"
+    depends_on:
+      api:
+        condition: service_healthy
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "bun -e 'const r = await fetch(\"http://127.0.0.1:3000/docs\"); if (!r.ok) process.exit(1);'"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+
+volumes:
+  backend-db:
