@@ -29,6 +29,9 @@ export function Navbar() {
             <Link href="/clinics/alpen-klinik" className="transition hover:text-teal-600">
               Alpen Klinik
             </Link>
+            <Link href="/docs" className="transition hover:text-teal-600">
+              Docs
+            </Link>
           </nav>
         </div>
 
