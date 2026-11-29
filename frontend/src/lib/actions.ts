@@ -43,3 +43,13 @@ export async function ingestProtocolAction(
     };
   }
 }
+
+export async function revalidateProtocolCachesAction(
+  tenantSlug: string,
+  protocolSlug: string
+): Promise<void> {
+  revalidatePath(`/clinics/${tenantSlug}`);
+  revalidatePath(`/clinics/${tenantSlug}/protocols/${protocolSlug}`);
+  revalidatePath("/");
+  revalidateTag(`protocols-${tenantSlug}`);
+}

@@ -30,7 +30,7 @@ Rehabilitation clinics receive dense, unstructured clinical documents every day:
 | :--- | :--- | :--- |
 | **Multi-Tenant Clinic Directory** | Clear entry point for each independent rehabilitation clinic. | Strict *Mandantentrennung*: no cross-clinic protocol feeds or shared queries. |
 | **Isolated Clinic Catalog & Phase Filters** | Therapists browse protocols scoped strictly to their clinic and filter by clinical phase (`Acute`, `Subacute`, `Return-to-Sport`, `Maintenance`). | Database- and route-level tenant scoping (`tenant_slug`). |
-| **Pre-LLM DSGVO PII Sanitization** | Clinicians paste raw German or English clinical notes without manual redaction. | Deterministic regex scrubbing strips names, *Versichertennummer*, dates, phones, emails, and addresses into `[REDACTED]` before LLM calls or storage. |
+| **Pre-LLM DSGVO PII Sanitization (Live SSE)** | Clinicians paste raw German or English clinical notes and watch an immediate DSGVO Redaction Receipt stream live before AI extraction. | Deterministic regex scrubbing strips PII into `[REDACTED]` over a `POST` SSE stream (never query params) before LLM calls or storage. |
 | **Structured Clinical Extraction** | Converts free text into ICD-10 code, rehab phase, duration, exercise table (dosage + contraindications), and red-flag warnings. | Gemini 2.5 Flash JSON-schema extraction with seamless rule-based fallback. |
 | **HL7 FHIR R4 `CarePlan` Export** | Enables immediate interoperability with hospital EHRs and therapy software. | One-click inspect, copy, and `.json` download with SNOMED-CT coding. |
 | **Instant Portal Publication** | Newly parsed protocols appear in the clinic catalog immediately. | Next.js Server Actions trigger targeted on-demand ISR cache revalidation. |
@@ -99,9 +99,13 @@ flowchart LR
 - **What it does:** Provides a clinical note submission workspace scoped to the active clinic:
   - **One-Click Test Samples:** Pre-built German (ACL reconstruction / *VKB-Ruptur*) and English (Post-stroke MCA hemiparesis) discharge summaries loaded with realistic PII (honorifics, names, *Versichertennummer*, birthdates, German & English street addresses, phone numbers, emails) so evaluators can immediately verify end-to-end redaction and extraction.
   - **Live Character Validation:** Requires at least **15 characters** (enforced consistently in the browser form, Next.js Server Action, and FastAPI Pydantic schema) to prevent empty or noisy LLM calls.
-  - **Automatic Sanitization & Extraction:** Submitting invokes a Next.js Server Action (`ingestProtocolAction`), which sends the note to FastAPI over the private internal network, redacts PII, extracts the structured protocol, persists it under the clinic's `tenant_slug`, invalidates caches, and redirects straight to the new protocol page.
+  - **Live SSE Streaming Pipeline & Redaction Receipt:** Submitting opens a `POST` Server-Sent Events stream through the Next.js BFF proxy (`/api/clinics/[tenant]/ingest-stream` → FastAPI `POST /api/tenants/{tenant_slug}/protocols/parse/stream`), streaming four real-time stages:
+    1. `redacted` — Immediate **DSGVO PII Redaction Receipt** (`pii_audit` counts per entity category + `[REDACTED]` preview) *before* extraction starts.
+    2. `extracting` — Announces the active engine (`gemini-2.5-flash` or `heuristic-fallback`).
+    3. `fhir_mapped` — Reports extracted ICD-10 code, rehab phase, exercise count, and red-flag count.
+    4. `complete` — Delivers the persisted `ProtocolResponse` + latency (`latency_ms`) and triggers on-demand ISR cache revalidation (`revalidateProtocolCachesAction`).
 - **Why designed this way:**
-  - **Privacy by Design (DSGVO Art. 25):** Redaction happens deterministically on the backend *before* calling Gemini and *before* writing to SQLite — raw PII never leaves the trust boundary or hits disk.
+  - **Privacy by Design (DSGVO Art. 25):** Redaction happens deterministically on the backend *before* calling Gemini and *before* writing to SQLite — and raw notes are sent exclusively in a `POST` JSON body (never in `GET EventSource` URL query parameters that get logged by reverse proxies).
   - **Resilience by Design:** Clinics cannot tolerate ingestion downtime when an external LLM API key is missing, rate-limited, or unreachable. The deterministic heuristic fallback guarantees 100% availability and predictable behavior in offline/demo/CI environments.
 
 ### Feature 4: Structured Clinical Protocol Detail Page (`/clinics/[tenant]/protocols/[slug]`)
@@ -389,13 +393,16 @@ erDiagram
 | `GET /api/tenants/{tenant_slug}` | `CurrentTenant`, `DbSession` | `200 OK` (`TenantResponse`) | `404` if tenant unknown | Uses shared `get_existing_tenant` FastAPI dependency. |
 | `GET /api/tenants/{tenant_slug}/protocols` | `CurrentTenant`, `DbSession`, optional `?phase=` | `200 OK` (`list[ProtocolResponse]`) | `404` if tenant unknown | Case-insensitive `phase` filter; ordered by `created_at DESC`. |
 | `GET /api/tenants/{tenant_slug}/protocols/{slug}` | `DbSession` | `200 OK` (`ProtocolResponse`) | `404` if slug missing in tenant | Enforces `tenant_slug` AND `slug` match; prevents cross-tenant reads. |
-| `POST /api/tenants/{tenant_slug}/protocols/parse` | `CurrentTenant`, `ParseProtocolRequest` (`raw_text` `min_length=15`), `DbSession` | `201 Created` (`ProtocolResponse`) | `404` unknown tenant, `422` invalid payload | Runs PII redaction → Gemini/heuristic extraction → unique slug → DB commit → FHIR build. |
+| `POST /api/tenants/{tenant_slug}/protocols/parse` | `CurrentTenant`, `ParseProtocolRequest` (`raw_text` `min_length=15`), `DbSession` | `201 Created` (`ProtocolResponse`) | `404` unknown tenant, `422` invalid payload | Synchronous JSON ingestion endpoint. |
+| `POST /api/tenants/{tenant_slug}/protocols/parse/stream` | `CurrentTenant`, `ParseProtocolRequest` (`raw_text` `min_length=15`), `DbSession` | `200 OK` (`text/event-stream`) | `404` unknown tenant, `422` invalid payload | Streams `event: stage` (`redacted`, `extracting`, `fhir_mapped`) and `event: complete` (`protocol`, `latency_ms`) with `Cache-Control: no-cache, no-transform` and `X-Accel-Buffering: no`. |
 
 ### Next.js Frontend Endpoints & Server Actions (`http://localhost:3000`)
 
 | Entry Point | File | Contract |
 | :--- | :--- | :--- |
-| `ingestProtocolAction(tenantSlug, prevState, formData)` | `frontend/src/lib/actions.ts` | Validates `rawText.trim().length >= 15`, calls `parseAndSaveProtocol()`, runs `revalidatePath` (`/clinics/${tenantSlug}`, `/clinics/${tenantSlug}/protocols/${slug}`, `/`) and `revalidateTag("protocols-${tenantSlug}")`, returns `{ success, slug?, error? }`. |
+| `POST /api/clinics/[tenant]/ingest-stream` | `frontend/src/app/api/clinics/[tenant]/ingest-stream/route.ts` | BFF SSE proxy (`force-dynamic`, `nodejs`). Validates `tenant` slug (`^[a-z0-9][a-z0-9-]{0,63}$`) and `raw_text.length >= 15`, forwards `request.signal` to FastAPI `/parse/stream`, streams `text/event-stream`. |
+| `revalidateProtocolCachesAction(tenantSlug, slug)` | `frontend/src/lib/actions.ts` | Server Action called after SSE `complete` to invalidate `/`, `/clinics/[tenant]`, `/clinics/[tenant]/protocols/[slug]`, and `protocols-[tenant]`. |
+| `ingestProtocolAction(tenantSlug, prevState, formData)` | `frontend/src/lib/actions.ts` | Synchronous Server Action fallback invoking `POST /parse` + cache revalidation. |
 | `POST /api/revalidate` | `frontend/src/app/api/revalidate/route.ts` | Expects `{ secret, tag? , path? }`. Fails closed (`503`) if `REVALIDATION_SECRET` env var is unset; compares secret via `crypto.timingSafeEqual` (`401` on mismatch); validates `path.startsWith("/")` or non-empty `tag` (`400` otherwise). |
 
 ---

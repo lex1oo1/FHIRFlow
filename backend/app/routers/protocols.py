@@ -1,23 +1,31 @@
+import logging
+import time
+from collections.abc import AsyncGenerator
 from datetime import UTC, datetime
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi.responses import StreamingResponse
 from slugify import slugify
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.config import settings
 from app.database import get_db
 from app.models import Protocol, Tenant
 from app.schemas import (
     ExerciseSchema,
     ParseProtocolRequest,
+    ProtocolExtractionSchema,
     ProtocolResponse,
     TenantResponse,
     build_fhir_care_plan,
 )
 from app.services.llm_parser import parse_clinical_protocol
-from app.services.pii_redactor import anonymize_clinical_text
+from app.services.pii_redactor import anonymize_clinical_text, inspect_pii_entities
+from app.services.sse import SSE_HEADERS, format_sse
 
+logger = logging.getLogger("rehabridge.protocols")
 router = APIRouter(prefix="/api", tags=["Protocols & Tenants"])
 DbSession = Annotated[AsyncSession, Depends(get_db)]
 
@@ -74,6 +82,89 @@ def _to_protocol_response(protocol: Protocol) -> ProtocolResponse:
     )
 
 
+async def _persist_extracted_protocol(
+    db: AsyncSession,
+    tenant_slug: str,
+    anonymized_text: str,
+    extracted: ProtocolExtractionSchema,
+) -> Protocol:
+    existing_slugs_res = await db.execute(
+        select(Protocol.slug).where(Protocol.tenant_slug == tenant_slug)
+    )
+    existing_slugs = set(existing_slugs_res.scalars().all())
+    slug = generate_unique_slug(extracted.title, existing_slugs)
+
+    protocol = Protocol(
+        tenant_slug=tenant_slug,
+        slug=slug,
+        title=extracted.title,
+        condition_code=extracted.condition_code,
+        rehab_phase=extracted.rehab_phase,
+        duration_weeks=extracted.duration_weeks,
+        raw_anonymized_text=anonymized_text,
+        created_at=datetime.now(UTC),
+    )
+    protocol.exercises = [ex.model_dump() for ex in extracted.exercises]
+    protocol.red_flags = extracted.red_flags
+
+    db.add(protocol)
+    await db.commit()
+    await db.refresh(protocol)
+    return protocol
+
+
+async def _stream_parse_pipeline(
+    tenant_slug: str,
+    raw_text: str,
+    db: AsyncSession,
+) -> AsyncGenerator[str, None]:
+    started = time.perf_counter()
+    try:
+        pii_audit = inspect_pii_entities(raw_text)
+        anonymized_text = anonymize_clinical_text(raw_text)
+        yield format_sse(
+            "stage",
+            {
+                "stage": "redacted",
+                "pii_audit": pii_audit,
+                "total_redacted": sum(pii_audit.values()),
+                "sanitized_preview": anonymized_text[:400],
+            },
+        )
+
+        parser_engine = "heuristic-fallback" if settings.is_mock_mode else "gemini-2.5-flash"
+        yield format_sse("stage", {"stage": "extracting", "parser_engine": parser_engine})
+        extracted = await parse_clinical_protocol(anonymized_text)
+
+        yield format_sse(
+            "stage",
+            {
+                "stage": "fhir_mapped",
+                "title": extracted.title,
+                "condition_code": extracted.condition_code,
+                "rehab_phase": extracted.rehab_phase,
+                "duration_weeks": extracted.duration_weeks,
+                "exercise_count": len(extracted.exercises),
+                "red_flag_count": len(extracted.red_flags),
+            },
+        )
+
+        protocol = await _persist_extracted_protocol(db, tenant_slug, anonymized_text, extracted)
+        response = _to_protocol_response(protocol)
+        latency_ms = round((time.perf_counter() - started) * 1000)
+        yield format_sse(
+            "complete",
+            {
+                "stage": "complete",
+                "latency_ms": latency_ms,
+                "protocol": response.model_dump(mode="json"),
+            },
+        )
+    except Exception:  # noqa: BLE001 — surface generic error frame without leaking internals
+        logger.exception("Streaming ingestion failed for tenant '%s'", tenant_slug)
+        yield format_sse("error", {"message": "Failed to process clinical protocol. Please try again."})
+
+
 @router.get("/tenants", response_model=list[TenantResponse])
 async def list_tenants(db: DbSession):
     """Lists all registered rehabilitation clinic tenants with protocol counts."""
@@ -81,9 +172,7 @@ async def list_tenants(db: DbSession):
     tenants = result.scalars().all()
 
     counts_result = await db.execute(
-        select(Protocol.tenant_slug, func.count(Protocol.id)).group_by(
-            Protocol.tenant_slug
-        )
+        select(Protocol.tenant_slug, func.count(Protocol.id)).group_by(Protocol.tenant_slug)
     )
     counts_by_tenant = dict(counts_result.all())
 
@@ -104,9 +193,7 @@ async def list_tenants(db: DbSession):
 @router.get("/tenants/{tenant_slug}", response_model=TenantResponse)
 async def get_tenant(tenant: CurrentTenant, db: DbSession):
     """Retrieves a single tenant clinic by slug."""
-    count_query = select(func.count(Protocol.id)).where(
-        Protocol.tenant_slug == tenant.slug
-    )
+    count_query = select(func.count(Protocol.id)).where(Protocol.tenant_slug == tenant.slug)
     count_res = await db.execute(count_query)
     protocol_count = count_res.scalar_one_or_none() or 0
 
@@ -177,28 +264,22 @@ async def parse_and_create_protocol(
     """
     anonymized_text = anonymize_clinical_text(payload.raw_text)
     extracted = await parse_clinical_protocol(anonymized_text)
-
-    existing_slugs_res = await db.execute(
-        select(Protocol.slug).where(Protocol.tenant_slug == tenant.slug)
-    )
-    existing_slugs = set(existing_slugs_res.scalars().all())
-    slug = generate_unique_slug(extracted.title, existing_slugs)
-
-    protocol = Protocol(
-        tenant_slug=tenant.slug,
-        slug=slug,
-        title=extracted.title,
-        condition_code=extracted.condition_code,
-        rehab_phase=extracted.rehab_phase,
-        duration_weeks=extracted.duration_weeks,
-        raw_anonymized_text=anonymized_text,
-        created_at=datetime.now(UTC),
-    )
-    protocol.exercises = [ex.model_dump() for ex in extracted.exercises]
-    protocol.red_flags = extracted.red_flags
-
-    db.add(protocol)
-    await db.commit()
-    await db.refresh(protocol)
-
+    protocol = await _persist_extracted_protocol(db, tenant.slug, anonymized_text, extracted)
     return _to_protocol_response(protocol)
+
+
+@router.post("/tenants/{tenant_slug}/protocols/parse/stream")
+async def stream_parse_protocol(
+    tenant: CurrentTenant,
+    payload: ParseProtocolRequest,
+    db: DbSession,
+):
+    """
+    Streams real-time DSGVO PII redaction receipt, extraction progress, FHIR R4 mapping,
+    and final persisted protocol as Server-Sent Events (POST body only — never query params).
+    """
+    return StreamingResponse(
+        _stream_parse_pipeline(tenant.slug, payload.raw_text, db),
+        media_type="text/event-stream",
+        headers=SSE_HEADERS,
+    )
