@@ -1,4 +1,4 @@
-.PHONY: help dev check check-backend check-frontend lint typecheck typecheck-backend typecheck-frontend test complexity build
+.PHONY: help dev check check-backend check-frontend lint typecheck typecheck-backend typecheck-frontend test test-e2e complexity build
 
 RUFF := $(shell command -v ruff 2>/dev/null || echo "uvx ruff")
 TY := $(shell command -v ty 2>/dev/null || echo "uvx ty")
@@ -29,6 +29,9 @@ typecheck-frontend: ## Type-check frontend with TypeScript
 
 test: ## Run backend pytest suite
 	cd backend && uv run pytest tests/ -v
+
+test-e2e: ## Run full-stack Playwright E2E suite (FastAPI + Next.js + Chromium)
+	cd frontend && bun run test:e2e
 
 complexity: ## Verify cyclomatic complexity (fail on C+) and show maintainability index
 	@output=$$($(RADON) cc backend/app -s -n C); \

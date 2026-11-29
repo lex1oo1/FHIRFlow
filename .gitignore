@@ -27,6 +27,8 @@ next-env.d.ts
 *.tsbuildinfo
 .bun-cache/
 .tmp/
+playwright-report/
+test-results/
 
 # Environment & Secrets
 .env

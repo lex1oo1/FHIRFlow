@@ -520,6 +520,7 @@ Designed with low cyclomatic complexity (`A` across all functions, max CC = 5):
     - `make lint` → `ruff check backend`
     - `make typecheck` → `ty check` + `bunx tsc --noEmit`
     - `make test` → `uv run pytest tests/ -v`
+    - `make test-e2e` → `cd frontend && bun run test:e2e` (launches isolated FastAPI `127.0.0.1:8100` + Next.js `127.0.0.1:3100` and runs 6 Chromium Playwright specs in `frontend/e2e/`)
     - `make complexity` → fails if any block in `backend/app` reaches Radon CC grade `C` or worse, then prints `radon cc` & `radon mi` summary
     - `make build` → `bun run build`
 - **Test Suite Structure (`backend/tests/`):**
