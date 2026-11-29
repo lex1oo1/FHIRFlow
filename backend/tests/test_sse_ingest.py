@@ -3,6 +3,7 @@ from typing import Any
 
 import pytest
 
+from app.services.compliance_events import compliance_bus
 from tests.samples import SAMPLE_ENGLISH_RAW, SAMPLE_GERMAN_RAW, assert_redaction
 
 
@@ -24,7 +25,8 @@ def _parse_sse_frames(body: str) -> list[tuple[str, dict[str, Any]]]:
 
 @pytest.mark.asyncio
 async def test_e2e_sse_stream_ingest_redaction_persistence_and_isolation(client):
-    """E2E: SSE stream parse -> verify DSGVO receipt & 4 stages -> read persisted FHIR protocol -> enforce 404 isolation."""
+    """E2E: SSE stream parse -> verify DSGVO receipt & 4 stages -> read persisted FHIR protocol -> verify compliance event & 404 isolation."""
+    compliance_bus.clear()
     response = await client.post(
         "/api/tenants/berlin-reha/protocols/parse/stream",
         json={"raw_text": SAMPLE_GERMAN_RAW},
@@ -59,6 +61,9 @@ async def test_e2e_sse_stream_ingest_redaction_persistence_and_isolation(client)
 
     fetched_other = await client.get(f"/api/tenants/alpen-klinik/protocols/{created['slug']}")
     assert fetched_other.status_code == 404
+
+    audit = await client.get("/api/admin/compliance/recent")
+    assert audit.status_code == 200 and audit.json()["summary"]["total_ingestions"] == 1
 
 
 @pytest.mark.asyncio

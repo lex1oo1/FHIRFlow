@@ -34,6 +34,7 @@ Rehabilitation clinics receive dense, unstructured clinical documents every day:
 | **Structured Clinical Extraction** | Converts free text into ICD-10 code, rehab phase, duration, exercise table (dosage + contraindications), and red-flag warnings. | Gemini 2.5 Flash JSON-schema extraction with seamless rule-based fallback. |
 | **HL7 FHIR R4 `CarePlan` Export** | Enables immediate interoperability with hospital EHRs and therapy software. | One-click inspect, copy, and `.json` download with SNOMED-CT coding. |
 | **Instant Portal Publication** | Newly parsed protocols appear in the clinic catalog immediately. | Next.js Server Actions trigger targeted on-demand ISR cache revalidation. |
+| **Zero-PII Compliance Console (`/admin`)** | Platform operators monitor DSGVO Art. 32 PII-scrubbing proof, LLM vs. fallback usage, and pipeline latency live across clinics. | Streams **only** aggregate counts & metadata via SSE — zero patient data or clinical text ever crosses tenant boundaries. |
 
 ## 1.3 Ubiquitous Language (DDD Glossary)
 
@@ -125,6 +126,12 @@ flowchart LR
 ### Feature 6: On-Demand Cache Revalidation
 - **What it does:** After ingestion, the Server Action immediately invalidates Next.js ISR caches for `/`, `/clinics/[tenant]`, `/clinics/[tenant]/protocols/[slug]`, and the `protocols-[tenant]` tag. A secured webhook endpoint (`POST /api/revalidate`) also allows external systems to trigger targeted path or tag invalidation.
 - **Why designed this way:** Combines fast SSR/ISR page loads (`revalidate: 60s` for lists, `300s` for protocol pages) with zero-lag updates whenever clinicians publish a new protocol.
+
+### Feature 7: Zero-PII Cross-Tenant Compliance & Pipeline Console (`/admin`)
+- **What it does:** Provides a real-time operations dashboard connected via `EventSource` to `/api/admin/compliance-stream` (proxied by Next.js BFF to FastAPI `GET /api/admin/compliance/stream`):
+  - Hydrates immediately on connect with a `snapshot` frame (last 50 events + aggregate KPIs) and receives live `audit` frames whenever any clinic ingests a note.
+  - Displays live KPIs (Total Ingestions, PII Entities Scrubbed, Gemini vs. Heuristic Split, Avg Latency & Red-Flag Count), clinic filters, and a live Zero-PII Audit Log.
+- **Why designed this way:** Under DSGVO Art. 9 / Art. 28 / § 203 StGB, platform admins must **never** view patient clinical narratives across clinic tenants. `ComplianceAuditEvent` enforces `extra="forbid"` and carries strictly numeric/operational telemetry (`pii_entities_redacted`, `parser_engine`, `exercise_count`, `red_flag_count`, `latency_ms`), turning compliance into an auditable Art. 32 control without violating *Mandantentrennung*.
 
 ---
 
@@ -393,14 +400,17 @@ erDiagram
 | `GET /api/tenants/{tenant_slug}` | `CurrentTenant`, `DbSession` | `200 OK` (`TenantResponse`) | `404` if tenant unknown | Uses shared `get_existing_tenant` FastAPI dependency. |
 | `GET /api/tenants/{tenant_slug}/protocols` | `CurrentTenant`, `DbSession`, optional `?phase=` | `200 OK` (`list[ProtocolResponse]`) | `404` if tenant unknown | Case-insensitive `phase` filter; ordered by `created_at DESC`. |
 | `GET /api/tenants/{tenant_slug}/protocols/{slug}` | `DbSession` | `200 OK` (`ProtocolResponse`) | `404` if slug missing in tenant | Enforces `tenant_slug` AND `slug` match; prevents cross-tenant reads. |
-| `POST /api/tenants/{tenant_slug}/protocols/parse` | `CurrentTenant`, `ParseProtocolRequest` (`raw_text` `min_length=15`), `DbSession` | `201 Created` (`ProtocolResponse`) | `404` unknown tenant, `422` invalid payload | Synchronous JSON ingestion endpoint. |
-| `POST /api/tenants/{tenant_slug}/protocols/parse/stream` | `CurrentTenant`, `ParseProtocolRequest` (`raw_text` `min_length=15`), `DbSession` | `200 OK` (`text/event-stream`) | `404` unknown tenant, `422` invalid payload | Streams `event: stage` (`redacted`, `extracting`, `fhir_mapped`) and `event: complete` (`protocol`, `latency_ms`) with `Cache-Control: no-cache, no-transform` and `X-Accel-Buffering: no`. |
+| `POST /api/tenants/{tenant_slug}/protocols/parse` | `CurrentTenant`, `ParseProtocolRequest` (`raw_text` `min_length=15`), `DbSession` | `201 Created` (`ProtocolResponse`) | `404` unknown tenant, `422` invalid payload | Synchronous JSON ingestion: PII redaction → Gemini/heuristic extraction → DB commit → zero-PII `ComplianceAuditEvent` → FHIR build. |
+| `POST /api/tenants/{tenant_slug}/protocols/parse/stream` | `CurrentTenant`, `ParseProtocolRequest` (`raw_text` `min_length=15`), `DbSession` | `200 OK` (`text/event-stream`) | `404` unknown tenant, `422` invalid payload | Streams `event: stage` (`redacted`, `extracting`, `fhir_mapped`) and `event: complete` (`protocol`, `latency_ms`) while publishing a zero-PII `ComplianceAuditEvent` to `/admin`. |
+| `GET /api/admin/compliance/recent` | `AdminGuard` (`X-Admin-Token` when `ADMIN_API_TOKEN` set) | `200 OK` (`ComplianceSnapshotResponse`) | `401` invalid token | Returns recent zero-PII audit events (ring buffer max 50) + aggregate KPIs. |
+| `GET /api/admin/compliance/stream` | `AdminGuard` (`X-Admin-Token` when `ADMIN_API_TOKEN` set) | `200 OK` (`text/event-stream`) | `401` invalid token | Sends initial `event: snapshot`, then streams `event: audit` + `: keep-alive` heartbeats every 15s. |
 
 ### Next.js Frontend Endpoints & Server Actions (`http://localhost:3000`)
 
 | Entry Point | File | Contract |
 | :--- | :--- | :--- |
 | `POST /api/clinics/[tenant]/ingest-stream` | `frontend/src/app/api/clinics/[tenant]/ingest-stream/route.ts` | BFF SSE proxy (`force-dynamic`, `nodejs`). Validates `tenant` slug (`^[a-z0-9][a-z0-9-]{0,63}$`) and `raw_text.length >= 15`, forwards `request.signal` to FastAPI `/parse/stream`, streams `text/event-stream`. |
+| `GET /api/admin/compliance-stream` | `frontend/src/app/api/admin/compliance-stream/route.ts` | BFF SSE proxy (`force-dynamic`, `nodejs`). Attaches server-side `X-Admin-Token` (`ADMIN_API_TOKEN`), forwards `request.signal` to FastAPI `/api/admin/compliance/stream`, streams `text/event-stream`. |
 | `revalidateProtocolCachesAction(tenantSlug, slug)` | `frontend/src/lib/actions.ts` | Server Action called after SSE `complete` to invalidate `/`, `/clinics/[tenant]`, `/clinics/[tenant]/protocols/[slug]`, and `protocols-[tenant]`. |
 | `ingestProtocolAction(tenantSlug, prevState, formData)` | `frontend/src/lib/actions.ts` | Synchronous Server Action fallback invoking `POST /parse` + cache revalidation. |
 | `POST /api/revalidate` | `frontend/src/app/api/revalidate/route.ts` | Expects `{ secret, tag? , path? }`. Fails closed (`503`) if `REVALIDATION_SECRET` env var is unset; compares secret via `crypto.timingSafeEqual` (`401` on mismatch); validates `path.startsWith("/")` or non-empty `tag` (`400` otherwise). |

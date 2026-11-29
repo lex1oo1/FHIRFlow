@@ -10,7 +10,7 @@ from sqlalchemy import select
 from app.config import settings
 from app.database import AsyncSessionLocal, init_db
 from app.models import Protocol, Tenant
-from app.routers import protocols
+from app.routers import compliance, protocols
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("rehabridge")
@@ -241,6 +241,7 @@ app.add_middleware(
 )
 
 app.include_router(protocols.router)
+app.include_router(compliance.router)
 
 @app.get("/api/health", tags=["System"])
 async def health_check():

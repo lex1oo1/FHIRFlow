@@ -32,6 +32,9 @@ export function Navbar() {
             <Link href="/docs" className="transition hover:text-teal-600">
               Docs
             </Link>
+            <Link href="/admin" className="transition hover:text-teal-600">
+              Compliance
+            </Link>
           </nav>
         </div>
 

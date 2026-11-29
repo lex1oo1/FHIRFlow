@@ -21,6 +21,7 @@ from app.schemas import (
     TenantResponse,
     build_fhir_care_plan,
 )
+from app.services.compliance_events import ComplianceAuditEvent, compliance_bus
 from app.services.llm_parser import parse_clinical_protocol
 from app.services.pii_redactor import anonymize_clinical_text, inspect_pii_entities
 from app.services.sse import SSE_HEADERS, format_sse
@@ -113,6 +114,26 @@ async def _persist_extracted_protocol(
     return protocol
 
 
+def _publish_compliance_audit(
+    tenant_slug: str,
+    parser_engine: str,
+    pii_audit: dict[str, int],
+    extracted: ProtocolExtractionSchema,
+    latency_ms: int,
+) -> None:
+    compliance_bus.publish(
+        ComplianceAuditEvent(
+            tenant_slug=tenant_slug,
+            parser_engine=parser_engine,
+            pii_entities_redacted=pii_audit,
+            total_pii_redacted=sum(pii_audit.values()),
+            exercise_count=len(extracted.exercises),
+            red_flag_count=len(extracted.red_flags),
+            latency_ms=latency_ms,
+        )
+    )
+
+
 async def _stream_parse_pipeline(
     tenant_slug: str,
     raw_text: str,
@@ -152,6 +173,7 @@ async def _stream_parse_pipeline(
         protocol = await _persist_extracted_protocol(db, tenant_slug, anonymized_text, extracted)
         response = _to_protocol_response(protocol)
         latency_ms = round((time.perf_counter() - started) * 1000)
+        _publish_compliance_audit(tenant_slug, parser_engine, pii_audit, extracted, latency_ms)
         yield format_sse(
             "complete",
             {
@@ -260,11 +282,16 @@ async def parse_and_create_protocol(
     """
     Ingests raw clinical text, redacts PII in accordance with EU DSGVO,
     extracts structured FHIR fields via Gemini 2.5 Flash / heuristic fallback,
-    saves the protocol, and returns the persisted record.
+    saves the protocol, publishes a zero-PII compliance audit event, and returns the record.
     """
+    started = time.perf_counter()
+    pii_audit = inspect_pii_entities(payload.raw_text)
     anonymized_text = anonymize_clinical_text(payload.raw_text)
+    parser_engine = "heuristic-fallback" if settings.is_mock_mode else "gemini-2.5-flash"
     extracted = await parse_clinical_protocol(anonymized_text)
     protocol = await _persist_extracted_protocol(db, tenant.slug, anonymized_text, extracted)
+    latency_ms = round((time.perf_counter() - started) * 1000)
+    _publish_compliance_audit(tenant.slug, parser_engine, pii_audit, extracted, latency_ms)
     return _to_protocol_response(protocol)
 
 
@@ -276,7 +303,8 @@ async def stream_parse_protocol(
 ):
     """
     Streams real-time DSGVO PII redaction receipt, extraction progress, FHIR R4 mapping,
-    and final persisted protocol as Server-Sent Events (POST body only — never query params).
+    and final persisted protocol as Server-Sent Events (POST body only — never query params),
+    while publishing a zero-PII compliance audit event to the live /admin stream.
     """
     return StreamingResponse(
         _stream_parse_pipeline(tenant.slug, payload.raw_text, db),

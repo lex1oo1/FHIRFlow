@@ -6,6 +6,7 @@ SSE_HEADERS: dict[str, str] = {
     "Connection": "keep-alive",
     "X-Accel-Buffering": "no",
 }
+SSE_HEARTBEAT = ": keep-alive\n\n"
 
 
 def format_sse(event: str, data: dict[str, Any]) -> str:
