@@ -86,6 +86,8 @@ flowchart TD
 
 2. Launch services:
    ```bash
+   make up
+   # or directly:
    docker compose up --build
    ```
 

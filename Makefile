@@ -1,4 +1,4 @@
-.PHONY: help dev check check-backend check-frontend lint typecheck typecheck-backend typecheck-frontend test test-e2e complexity build
+.PHONY: help dev up down check check-backend check-frontend lint typecheck typecheck-backend typecheck-frontend test test-e2e complexity build
 
 RUFF := $(shell command -v ruff 2>/dev/null || echo "uvx ruff")
 TY := $(shell command -v ty 2>/dev/null || echo "uvx ty")
@@ -9,6 +9,12 @@ help: ## Show available targets
 
 dev: ## Start both FastAPI backend (8000) and Next.js frontend (3000)
 	@./scripts/dev.sh
+
+up: ## Build and start the local Docker Compose stack (api:8000, web:3000)
+	docker compose up --build
+
+down: ## Stop and remove the local Docker Compose stack
+	docker compose down
 
 check: check-backend check-frontend ## Run all backend and frontend checks
 
