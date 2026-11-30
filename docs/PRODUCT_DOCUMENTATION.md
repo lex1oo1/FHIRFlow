@@ -1,10 +1,10 @@
 # RehaBridge — Product, Domain & Engineering Documentation
 
 > **How to read this document (Progressive Disclosure Format):**
-> This documentation is structured into **three depth levels** aligned with **Domain-Driven Design (DDD)** and the **C4 + UML** modeling approach:
+> This documentation is structured into **three depth levels** aligned with **Domain-Driven Design (DDD)** and the **C4 (Levels 1–4) + UML** modeling approach:
 > - **Level 1 (Visible below):** Executive, clinical, and product overview — *what* RehaBridge does, *why* it exists, its **Ubiquitous Language**, and its **Bounded Contexts** (C4 Level 1: System Context).
-> - **Level 2 (Click to expand):** Full functional specification, user journeys, product trade-offs, domain invariants, **C4 Level 2 (Containers)**, and **UML Sequence Diagram**.
-> - **Level 3 (Click to expand):** Exhaustive **Developer & Engineering Reference** — **C4 Level 3 (Components)**, **UML Class & ER Diagrams**, API contracts, PII regex pipeline, Gemini + heuristic fallback rules, HL7 FHIR R4 mapping, security hardening, and quality gates.
+> - **Level 2 (Click to expand):** Full functional specification, user journeys, product trade-offs, domain invariants, **C4 Level 2 (Containers)**, and **UML Sequence Diagram** (streaming SSE ingestion + live `/admin` compliance telemetry).
+> - **Level 3 (Click to expand):** Exhaustive **Developer & Engineering Reference** — **C4 Level 3 (Components)**, **C4 Level 4 (Code: UML Class & ER Diagrams)**, API contracts, PII regex pipeline, Gemini + heuristic fallback rules, HL7 FHIR R4 mapping, security hardening, and quality gates.
 
 ---
 
@@ -56,24 +56,27 @@ All stakeholders — clinicians, product managers, compliance officers, and engi
 
 ## 1.4 Bounded Contexts (Strategic DDD)
 
-RehaBridge is organized around **four cohesive Bounded Contexts**:
+RehaBridge is organized around **five cohesive Bounded Contexts**:
 
 1. **Clinic Tenancy Context:** Manages clinic identities (`Tenant`), specialties, tenant existence validation, and strict partition boundaries (`tenant_slug`).
 2. **Privacy & PII Sanitization Context:** Owns deterministic German/English PII detection, `[REDACTED]` masking, and entity audit counting (`inspect_pii_entities`) prior to any external processing.
-3. **Clinical Extraction Context:** Translates sanitized prose into structured rehabilitation protocols using either Google Gemini 2.5 Flash (structured JSON output) or the deterministic clinical heuristic rule engine.
+3. **Clinical Extraction Context:** Translates sanitized prose into structured rehabilitation protocols using either Google Gemini 2.5 Flash (structured JSON output) or the deterministic clinical heuristic rule engine, streamed live over `POST` SSE.
 4. **FHIR Interoperability & Portal Delivery Context:** Projects stored protocols into HL7 FHIR R4 `CarePlan` resources and serves SEO-ready, tenant-scoped clinic catalogs and protocol views via Next.js SSR/ISR.
+5. **Zero-PII Compliance Telemetry Context:** Publishes strictly aggregate, `extra="forbid"` operational audit metrics (`ComplianceAuditEvent`) to an async pub/sub event bus powering the live `/admin` DSGVO Art. 32 compliance console via SSE.
 
 ## 1.5 System Context (C4 — Level 1)
 
 ```mermaid
 flowchart LR
-    Clinician["Clinician / Physical Therapist\n(Submits notes, reviews protocols & red flags)"]
+    Clinician["Clinician / Physical Therapist\n(Submits notes via SSE, reviews protocols & red flags)"]
+    ComplianceAdmin["Compliance Officer / Platform Admin\n(Monitors live zero-PII DSGVO telemetry on /admin)"]
     EHR["Downstream EHR / Clinical System\n(Consumes HL7 FHIR R4 CarePlan JSON)"]
     Gemini["Google Gemini 2.5 Flash API\n(External LLM — receives ONLY PII-sanitized text)"]
 
     RehaBridge["RehaBridge Platform\n(Multi-Tenant Clinical Protocol Parser & FHIR Hub)"]
 
-    Clinician -->|"Browses isolated clinic catalog,\nsubmits raw clinical notes (HTTPS)"| RehaBridge
+    Clinician -->|"Browses isolated clinic catalog,\nstreams clinical notes (HTTPS / POST SSE)"| RehaBridge
+    ComplianceAdmin -->|"Subscribes to zero-PII telemetry\n(/admin EventSource SSE)"| RehaBridge
     RehaBridge -->|"Sends [REDACTED] sanitized text,\nreceives structured JSON"| Gemini
     RehaBridge -->|"Exports FHIR R4 CarePlan JSON\n(Copy / Download)"| EHR
 ```
@@ -162,15 +165,21 @@ flowchart LR
 ```mermaid
 flowchart TD
     User["Clinician Browser"]
+    Admin["Compliance Officer Browser"]
 
     subgraph Frontend["Next.js 15 App Router Container (Bun, Port 3000)"]
-        SSR["SSR / ISR Pages\n(/, /clinics/[tenant], /protocols/[slug])"]
-        Action["Server Action\n(ingestProtocolAction)"]
+        SSR["SSR / ISR Pages\n(/, /clinics/[tenant], /protocols/[slug], /docs)"]
+        AdminUI["Compliance Console UI\n(/admin — EventSource Client)"]
+        IngestBFF["Ingest SSE BFF Proxy\n(POST /api/clinics/[tenant]/ingest-stream)"]
+        AdminBFF["Compliance SSE BFF Proxy\n(GET /api/admin/compliance-stream)"]
+        Action["Server Actions\n(revalidateProtocolCachesAction, ingestProtocolAction)"]
         RevalAPI["Route Handler\n(POST /api/revalidate)"]
     end
 
     subgraph Backend["FastAPI Backend Container (Python 3.12 + uv, Port 8000)"]
-        API["REST API Router\n(/api/tenants, /api/health)"]
+        API["Protocols REST & SSE Router\n(/api/tenants, /parse, /parse/stream)"]
+        ComplianceAPI["Compliance Telemetry Router\n(/api/admin/compliance/recent & /stream)"]
+        ComplianceBus["In-Memory Pub/Sub Bus\n(ComplianceEventBus, max 50 events)"]
         Redactor["DSGVO PII Sanitizer\n(pii_redactor.py)"]
         Parser["Extraction Service\n(llm_parser.py)"]
         FhirMapper["FHIR R4 CarePlan Builder\n(schemas.py)"]
@@ -180,46 +189,61 @@ flowchart TD
     Gemini["Google Gemini 2.5 Flash API\n(External HTTPS)"]
 
     User -->|"HTTPS Page Requests"| SSR
-    User -->|"Form Submit (Raw Note)"| Action
+    User -->|"POST Raw Note (SSE Stream)"| IngestBFF
+    User -->|"Post-Stream Cache Invalidation"| Action
+    Admin -->|"GET EventSource (/admin)"| AdminUI
+    AdminUI -->|"SSE Subscription"| AdminBFF
+
     SSR -->|"GET /api/tenants/... (INTERNAL_API_URL)"| API
-    Action -->|"POST /api/tenants/{slug}/protocols/parse"| API
+    IngestBFF -->|"POST /parse/stream (SSE)"| API
+    AdminBFF -->|"GET /api/admin/compliance/stream + X-Admin-Token"| ComplianceAPI
     Action -.->|"revalidatePath & revalidateTag"| SSR
     RevalAPI -.->|"Secret-Protected Revalidation"| SSR
 
     API --> Redactor
-    Redactor -->|"Sanitized [REDACTED] Text"| Parser
+    Redactor -->|"Sanitized [REDACTED] Text + pii_audit"| Parser
     Parser -->|"JSON Schema Request (when API key set)"| Gemini
     API --> FhirMapper
     API -->|"SQLAlchemy 2.0 Async ORM"| DB
+    API -->|"Publish Zero-PII ComplianceAuditEvent"| ComplianceBus
+    ComplianceBus -->|"Broadcast live audit frames"| ComplianceAPI
 ```
 
 ---
 
-## 2.4 End-to-End Ingestion Sequence (UML Sequence Diagram)
+## 2.4 End-to-End Streaming Ingestion & Live Compliance Sequence (UML Sequence Diagram)
 
 ```mermaid
 sequenceDiagram
     autonumber
     actor Clinician
+    actor Admin as Compliance Officer (/admin)
     participant UI as IngestForm (Client)
-    participant Action as ingestProtocolAction (Next.js Server)
+    participant BFF as Next.js BFF (/ingest-stream & /compliance-stream)
     participant API as FastAPI Router (protocols.py)
     participant PII as PII Redactor (pii_redactor.py)
     participant LLM as Parser (llm_parser.py)
     participant Gemini as Gemini 2.5 Flash API
     participant DB as SQLite (AsyncSession)
+    participant Bus as ComplianceEventBus + compliance.py
 
-    Clinician->>UI: Paste clinical note (or pick German/English sample) & submit
+    Admin->>BFF: GET /api/admin/compliance-stream (EventSource)
+    BFF->>Bus: GET /api/admin/compliance/stream (X-Admin-Token)
+    Bus-->>Admin: event: snapshot (summary + recent zero-PII events)
+
+    Clinician->>UI: Paste clinical note (or pick sample) & submit
     UI->>UI: Validate length >= 15 chars
-    UI->>Action: Submit FormData (rawText)
-    Action->>API: POST /api/tenants/{tenant_slug}/protocols/parse
-    API->>DB: CurrentTenant DI resolves Tenant by tenant_slug (404 if missing)
-    API->>PII: anonymize_clinical_text(raw_text)
-    PII-->>API: sanitized_text (all detected PII -> [REDACTED])
+    UI->>BFF: POST /api/clinics/{tenant}/ingest-stream (JSON body)
+    BFF->>API: POST /api/tenants/{tenant}/protocols/parse/stream
+    API->>DB: CurrentTenant DI resolves Tenant (404 if missing)
+    API->>PII: inspect_pii_entities() + anonymize_clinical_text()
+    PII-->>API: pii_audit counts + sanitized_text ([REDACTED])
+    API-->>UI: event: stage (redacted — DSGVO Redaction Receipt)
+    API-->>UI: event: stage (extracting — gemini-2.5-flash or heuristic-fallback)
     API->>LLM: parse_clinical_protocol(sanitized_text)
     alt GEMINI_API_KEY configured & MOCK_LLM=false
-        LLM->>Gemini: generate_content(model="gemini-2.5-flash", response_schema=ProtocolExtractionSchema)
-        alt Gemini returns valid JSON
+        LLM->>Gemini: generate_content(gemini-2.5-flash, response_schema)
+        alt Valid JSON returned
             Gemini-->>LLM: Structured JSON payload
         else API error or empty response
             LLM->>LLM: extract_fallback_heuristic(sanitized_text)
@@ -228,13 +252,14 @@ sequenceDiagram
         LLM->>LLM: extract_fallback_heuristic(sanitized_text)
     end
     LLM-->>API: ProtocolExtractionSchema
-    API->>DB: Query existing slugs for tenant_slug & insert Protocol
+    API-->>UI: event: stage (fhir_mapped — ICD-10, phase, counts)
+    API->>DB: Resolve unique slug & persist Protocol (sanitized only)
     DB-->>API: Persisted Protocol
-    API->>API: _to_protocol_response() -> build_fhir_care_plan()
-    API-->>Action: 201 Created (ProtocolResponse + fhir_care_plan)
-    Action->>Action: revalidatePath("/", "/clinics/{tenant}", ".../{slug}") & revalidateTag
-    Action-->>UI: { success: true, slug }
-    UI->>Clinician: router.push("/clinics/{tenant}/protocols/{slug}")
+    API->>Bus: publish(ComplianceAuditEvent — zero PII, counts & latency)
+    Bus-->>Admin: event: audit (live KPI + audit row update without reload)
+    API-->>UI: event: complete (ProtocolResponse + FHIR CarePlan + latency_ms)
+    UI->>BFF: revalidateProtocolCachesAction(tenant, slug)
+    UI->>Clinician: Navigate to /clinics/{tenant}/protocols/{slug}
 ```
 
 </details>
@@ -249,15 +274,18 @@ sequenceDiagram
 ```mermaid
 flowchart LR
     subgraph NextApp["frontend/src (Next.js 15 App Router)"]
-        Pages["App Pages\npage.tsx\nclinics/[tenant]/page.tsx\nclinics/[tenant]/ingest/page.tsx\nclinics/[tenant]/protocols/[slug]/page.tsx"]
-        Components["UI Components\nNavbar, Badges, ExerciseTable,\nFhirDrawer, IngestForm"]
-        LibApi["Data & Actions\nlib/api.ts, lib/actions.ts,\ntypes/protocol.ts"]
-        RevalRoute["API Route\napp/api/revalidate/route.ts"]
+        Pages["App Pages\npage.tsx, clinics/[tenant]/page.tsx,\ningest/page.tsx, protocols/[slug]/page.tsx,\nadmin/page.tsx, docs/page.tsx"]
+        Components["UI Components\nNavbar, Badges, ExerciseTable, FhirDrawer,\nIngestForm, ComplianceConsole,\nMarkdownRenderer, MermaidDiagram"]
+        LibApi["Data, SSE & Actions\nlib/api.ts, lib/actions.ts, lib/sse.ts,\nlib/markdown.ts, types/protocol.ts, types/compliance.ts"]
+        BffRoutes["API & SSE BFF Routes\napp/api/clinics/[tenant]/ingest-stream/route.ts,\napp/api/admin/compliance-stream/route.ts,\napp/api/revalidate/route.ts"]
     end
 
     subgraph FastAPIApp["backend/app (FastAPI + SQLAlchemy 2.0)"]
         Main["main.py\n(FastAPI lifespan, CORS,\nseed_data, /api/health)"]
-        Router["routers/protocols.py\n(DbSession, CurrentTenant,\nREST endpoints, slug gen)"]
+        Router["routers/protocols.py\n(DbSession, CurrentTenant,\nREST + /parse/stream SSE)"]
+        ComplianceRouter["routers/compliance.py\n(AdminGuard, /recent,\n/stream SSE + heartbeats)"]
+        ComplianceBus["services/compliance_events.py\n(ComplianceEventBus ring buffer,\nComplianceAuditEvent, ComplianceSummary)"]
+        SseSvc["services/sse.py\n(SSE_HEADERS, SSE_HEARTBEAT,\nformat_sse)"]
         Schemas["schemas.py\n(Pydantic v2 models,\nbuild_fhir_care_plan)"]
         RedactorSvc["services/pii_redactor.py\n(7 regex sanitizers,\ninspect_pii_entities)"]
         ParserSvc["services/llm_parser.py\n(Gemini SDK client,\ndeclarative heuristic rules)"]
@@ -268,23 +296,32 @@ flowchart LR
     Pages --> Components
     Pages --> LibApi
     Components --> LibApi
+    Components --> BffRoutes
     LibApi --> Router
+    BffRoutes --> Router
+    BffRoutes --> ComplianceRouter
     Main --> Router
+    Main --> ComplianceRouter
     Main --> Models
     Main --> Config
     Router --> Schemas
     Router --> RedactorSvc
     Router --> ParserSvc
     Router --> Models
+    Router --> SseSvc
+    Router --> ComplianceBus
+    ComplianceRouter --> ComplianceBus
+    ComplianceRouter --> SseSvc
+    ComplianceRouter --> Config
     ParserSvc --> Schemas
     ParserSvc --> Config
 ```
 
 ---
 
-## 3.2 Domain & Persistence Diagrams (UML Class & ER)
+## 3.2 Code-Level Domain, Telemetry & Persistence Models (C4 — Level 4: UML Class & ER)
 
-### UML Class Diagram (ORM Models & Schemas)
+### UML Class Diagram (ORM Models, Schemas & Compliance Event Bus)
 
 ```mermaid
 classDiagram
@@ -345,10 +382,44 @@ classDiagram
         +dict fhir_care_plan
     }
 
+    class ComplianceAuditEvent {
+        +str event_id
+        +datetime timestamp
+        +str tenant_slug
+        +str parser_engine
+        +dict pii_entities_redacted
+        +int total_pii_redacted
+        +int exercise_count
+        +int red_flag_count
+        +int latency_ms
+        +str status
+    }
+
+    class ComplianceSummary {
+        +int total_ingestions
+        +int total_pii_redacted
+        +int gemini_count
+        +int heuristic_count
+        +int avg_latency_ms
+        +int total_red_flags
+        +dict by_tenant
+    }
+
+    class ComplianceEventBus {
+        -deque _history
+        -set _subscribers
+        +publish(event) None
+        +recent(limit) list~ComplianceAuditEvent~
+        +summary() ComplianceSummary
+        +subscribe(heartbeat_seconds) AsyncGenerator
+    }
+
     Tenant "1" --> "0..*" Protocol : owns (cascade delete)
     Protocol ..> ProtocolResponse : projected via _to_protocol_response()
     ProtocolExtractionSchema "1" *-- "0..*" ExerciseSchema
     ProtocolResponse "1" *-- "0..*" ExerciseSchema
+    ComplianceEventBus "1" o-- "0..50" ComplianceAuditEvent : buffers & broadcasts
+    ComplianceEventBus ..> ComplianceSummary : aggregates KPIs
 ```
 
 ### Database ER Diagram (`backend/app/models.py`)
@@ -488,8 +559,8 @@ Designed with low cyclomatic complexity (`A` across all functions, max CC = 5):
   - `fetchProtocols(tenantSlug, phase)` → `revalidate: 60`, tag `[`protocols-${tenantSlug}`]`
   - `fetchProtocol(tenantSlug, slug)` → `revalidate: 300`, tag `[`protocol-${tenantSlug}-${slug}`]`
 - **Component Boundaries:**
-  - **Server Components:** `page.tsx`, `clinics/[tenant]/page.tsx`, `clinics/[tenant]/ingest/page.tsx`, `clinics/[tenant]/protocols/[slug]/page.tsx`, `Navbar.tsx`, `Badges.tsx`, `ExerciseTable.tsx`.
-  - **Client Components (`'use client'`):** `IngestForm.tsx` (form state, sample buttons, `useTransition` around Server Action), `FhirDrawer.tsx` (toggle drawer, clipboard copy, Blob download).
+  - **Server Components:** `page.tsx`, `clinics/[tenant]/page.tsx`, `clinics/[tenant]/ingest/page.tsx`, `clinics/[tenant]/protocols/[slug]/page.tsx`, `admin/page.tsx`, `docs/page.tsx`, `Navbar.tsx`, `Badges.tsx`, `ExerciseTable.tsx`.
+  - **Client Components (`'use client'`):** `IngestForm.tsx` (form state, sample buttons, `POST` SSE consumer via `lib/sse.ts`, DSGVO receipt timeline, `revalidateProtocolCachesAction`), `ComplianceConsole.tsx` (`EventSource` subscriber to `/api/admin/compliance-stream`, live KPIs & tenant filter), `FhirDrawer.tsx` (toggle drawer, clipboard copy, Blob download), `MarkdownRenderer.tsx`, `MermaidDiagram.tsx`.
 
 ---
 
@@ -501,13 +572,14 @@ Designed with low cyclomatic complexity (`A` across all functions, max CC = 5):
 | **CORS** | Explicit origin allow-list (never `*` with credentials), restricted methods (`GET`, `POST`, `OPTIONS`) and headers (`Content-Type`, `Authorization`). | `backend/app/main.py` |
 | **HTTP Headers** | `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: strict-origin-when-cross-origin`, `Permissions-Policy: camera=(), microphone=(), geolocation=()`. | `frontend/next.config.ts` |
 | **Webhook Security** | Fail-closed (`503` when `REVALIDATION_SECRET` unset), constant-time `crypto.timingSafeEqual` comparison, strict path/tag validation. | `frontend/src/app/api/revalidate/route.ts` |
-| **Input Validation** | Synchronized `min_length=15` validation across form, Server Action, and Pydantic `ParseProtocolRequest`; SQLAlchemy parameterized ORM queries throughout (zero raw SQL concatenation). | `IngestForm.tsx`, `actions.ts`, `schemas.py` |
+| **SSE & Compliance BFF** | `POST`-only raw note streaming (never URL query params), regex tenant-slug allow-list (`^[a-z0-9][a-z0-9-]{0,63}$`), `extra="forbid"` zero-PII telemetry schema, and `hmac.compare_digest` `X-Admin-Token` guard. | `ingest-stream/route.ts`, `compliance-stream/route.ts`, `compliance.py`, `compliance_events.py` |
+| **Input Validation** | Synchronized `min_length=15` validation across form, BFF proxy, Server Action, and Pydantic `ParseProtocolRequest`; SQLAlchemy parameterized ORM queries throughout (zero raw SQL concatenation). | `IngestForm.tsx`, `ingest-stream/route.ts`, `actions.ts`, `schemas.py` |
 | **Tenant Isolation** | DB `UniqueConstraint("tenant_slug", "slug")`, `CurrentTenant` FastAPI DI, tenant-scoped queries, zero cross-tenant protocol UI feeds. | `models.py`, `protocols.py`, `page.tsx` |
 
 ### Known Gaps & Recommended Next Production Milestones
-1. **Authentication & RBAC:** Clinics currently navigate via open URLs (`/clinics/[tenant]`). Production deployment with real patient-derived notes requires OIDC/OAuth2 authentication, HttpOnly/Secure session cookies, and server-side RBAC verifying the caller's membership in `tenant_slug`.
+1. **Authentication & RBAC:** Clinics and `/admin` currently operate without user login. Production deployment with real patient-derived notes requires OIDC/OAuth2 authentication, HttpOnly/Secure session cookies, server-side RBAC verifying membership in `tenant_slug`, and mandatory fail-closed admin session enforcement on `/api/admin/compliance-stream` and `/api/admin/compliance/*`.
 2. **Database Scaling:** Migrate SQLite to PostgreSQL with Row-Level Security (RLS) keyed on `tenant_slug` and proper Alembic migrations.
-3. **Observability & SSE Roadmap:** Wire `inspect_pii_entities()` into an async SSE event bus to power (a) real-time streaming ingestion receipts on `/clinics/[tenant]/ingest` and (b) a strictly **zero-PII** cross-tenant compliance telemetry console (`/admin`).
+3. **Multi-Worker Telemetry Scaling:** Back `ComplianceEventBus` (currently an in-memory per-process `asyncio.Queue` + ring buffer) with Redis Pub/Sub or NATS so live `/admin` SSE streams fan out across horizontally scaled FastAPI replicas.
 
 ---
 
@@ -529,5 +601,7 @@ Designed with low cyclomatic complexity (`A` across all functions, max CC = 5):
   - `test_pii_redactor.py`: German & English PII redaction (including labeled `Address:`, bare `Patient:` names, and `am DD.MM.` dates) + `inspect_pii_entities` metrics.
   - `test_parser_fhir.py`: Heuristic schema extraction, FHIR R4 `CarePlan` builder, and optional live Gemini 2.5 Flash eval (skipped when `GEMINI_API_KEY` is absent).
   - `test_api_protocols.py`: Health check, tenant listing, phase filtering, end-to-end parse/save, cross-tenant `404` isolation, and `min_length=15` validation.
+  - `test_sse_ingest.py`: End-to-end `POST` SSE streaming ingestion (`redacted`, `extracting`, `fhir_mapped`, `complete`), DSGVO receipt, compliance audit emission, and 404/422 pre-stream validation.
+  - `test_sse_compliance.py`: Live ASGI SSE compliance stream (`snapshot` + real-time `audit`), strict zero-PII payload assertions, and `X-Admin-Token` authentication (`401`/`200`).
 
 </details>
